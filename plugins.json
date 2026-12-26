@@ -1,0 +1,7 @@
+[
+    {"name": "force-sensor-fz", "repo": "Movement-Neuroscience-Lab/force-sensor-fz", "branch": "dev"},
+    {"name": "task-gen", "repo": "Movement-Neuroscience-Lab/task-generator", "branch": "dev"},
+    {"name": "visualizer", "repo": "Movement-Neuroscience-Lab/visualizer", "branch": "main"},
+    {"name": "eeg-collector", "repo": "Movement-Neuroscience-Lab/eeg-collector", "branch": "main"},
+    {"name": "eeg-processor", "repo": "Movement-Neuroscience-Lab/eeg-processor", "branch": "main"}
+]

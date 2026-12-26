@@ -1,0 +1,232 @@
+#!/usr/bin/env python3
+
+import os
+import re
+import socket as _socket
+import subprocess
+import sys
+import threading
+import time
+
+SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
+LIBS_DIR = os.path.join(SCRIPT_DIR, "libs")
+TEMPLATE_PATH = os.path.join(SCRIPT_DIR, "configs", "CL.ws.template")
+CONFIG_PATH = os.path.join(SCRIPT_DIR, "configs", "CL.ws")
+RTXI_PROFILE = "CL"
+RTXI_LOG_PATH = "/tmp/rtxi-cl-launch.log"
+
+def socket_live(path):
+    try:
+        s = _socket.socket(_socket.AF_UNIX, _socket.SOCK_STREAM)
+        s.settimeout(0.5)
+        s.connect(path)
+        s.close()
+        return True
+    except OSError:
+        return False
+
+
+def generate_workspace():
+    with open(TEMPLATE_PATH) as f:
+        content = f.read()
+    with open(CONFIG_PATH, "w") as f:
+        f.write(content.replace("{libs_dir}", LIBS_DIR))
+
+
+def find_rtxi_conf():
+    # RTXI runs as root, so check root's XDG config location first
+    r = subprocess.run(
+        ["sudo", "bash", "-c", "echo ${XDG_CONFIG_HOME:-$HOME/.config}/RTXI/RTXI.conf"],
+        capture_output=True, text=True
+    )
+    if r.returncode == 0:
+        candidate = r.stdout.strip()
+        exists = subprocess.run(["sudo", "test", "-f", candidate], capture_output=True)
+        if exists.returncode == 0:
+            return candidate
+
+    # Search common locations for an existing RTXI.conf
+    search = subprocess.run(
+        ["sudo", "find", "/root", "/home", "-maxdepth", "5",
+         "-name", "RTXI.conf", "-path", "*/RTXI/*"],
+        capture_output=True, text=True
+    )
+    if search.returncode == 0 and search.stdout.strip():
+        return search.stdout.strip().split("\n")[0]
+
+    # Config doesn't exist yet; default to root's standard location
+    if r.returncode == 0:
+        return r.stdout.strip()
+    return "/root/.config/RTXI/RTXI.conf"
+
+
+def upsert_ini_key(content, section, key, value):
+    section_re = re.compile(rf"(?ms)^\[{re.escape(section)}\]\n(.*?)(?=^\[|\Z)")
+    m = section_re.search(content)
+    if m:
+        block = m.group(1)
+        key_re = re.compile(rf"(?m)^{re.escape(key)}=.*$")
+        if key_re.search(block):
+            new_block = key_re.sub(f"{key}={value}", block)
+        else:
+            if block and not block.endswith("\n"):
+                block += "\n"
+            new_block = block + f"{key}={value}\n"
+        return content[:m.start(1)] + new_block + content[m.end(1):]
+
+    prefix = f"[{section}]\n{key}={value}\n\n"
+    return prefix + content
+
+
+def read_config_content(path):
+    try:
+        with open(path) as f:
+            return f.read()
+    except Exception:
+        r = subprocess.run(["sudo", "cat", path], capture_output=True, text=True)
+        return r.stdout if r.returncode == 0 else ""
+
+
+def write_config_content(path, content):
+    try:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w") as f:
+            f.write(content)
+        return True, ""
+    except Exception:
+        subprocess.run(["sudo", "mkdir", "-p", os.path.dirname(path)], capture_output=True)
+        result = subprocess.run(["sudo", "tee", path], input=content.encode(), capture_output=True)
+        if result.returncode != 0:
+            return False, result.stderr.decode().strip()
+        return True, ""
+
+
+def register_workspace():
+    """Point RTXI to our generated CL workspace for both root and current user configs."""
+    root_conf = find_rtxi_conf()
+    user_conf = os.path.join(os.path.expanduser("~"), ".config", "RTXI", "RTXI.conf")
+    conf_paths = []
+    for p in [root_conf, user_conf]:
+        if p and p not in conf_paths:
+            conf_paths.append(p)
+
+    for conf_path in conf_paths:
+        content = read_config_content(conf_path)
+        content = upsert_ini_key(content, "Workspaces", RTXI_PROFILE, CONFIG_PATH)
+        content = upsert_ini_key(content, "General", "Profile", RTXI_PROFILE)
+        content = upsert_ini_key(content, "General", "Workspace", CONFIG_PATH)
+
+        ok, err = write_config_content(conf_path, content)
+        if not ok:
+            print(f"Warning: could not update RTXI config {conf_path}: {err}")
+
+
+def automate_rtxi(proc, win_id_out, workspace_path):
+    """Background thread: detect RTXI window and load the workspace once."""
+    RTXI_TITLE = "RTXI - Real-time eXperimental Interface"
+    win_id = None
+    for _ in range(120):
+        if proc.poll() is not None:
+            return
+        r = subprocess.run(
+            ["xdotool", "search", "--name", RTXI_TITLE],
+            capture_output=True, text=True
+        )
+        if r.returncode == 0 and r.stdout.strip():
+            win_id = r.stdout.strip().split("\n")[0]
+            break
+        time.sleep(0.5)
+
+    if not win_id:
+        print("Warning: RTXI window not found")
+        return
+
+    win_id_out[0] = win_id
+    time.sleep(1.0)
+    subprocess.run(["xdotool", "windowfocus", "--sync", win_id], capture_output=True)
+    time.sleep(0.2)
+    subprocess.run(["xdotool", "key", "--window", win_id, "ctrl+o"], capture_output=True)
+    time.sleep(0.8)
+    subprocess.run(["xdotool", "key", "ctrl+l"], capture_output=True)
+    time.sleep(0.2)
+    subprocess.run(["xdotool", "key", "ctrl+a"], capture_output=True)
+    time.sleep(0.1)
+    subprocess.run(["xdotool", "type", "--delay", "1", workspace_path], capture_output=True)
+    time.sleep(0.1)
+    subprocess.run(["xdotool", "key", "Return"], capture_output=True)
+
+
+def main():
+    if not os.path.exists(TEMPLATE_PATH):
+        print("Error: CL.ws.template not found")
+        sys.exit(1)
+
+    generate_workspace()
+    register_workspace()
+
+    try:
+        rtxi_cmd = ["rtxi"]
+        if os.geteuid() != 0:
+            print("RTXI requires root for EVL real-time — you may be prompted for your password.")
+            rtxi_cmd = ["sudo", "-H"] + rtxi_cmd
+        log_file = open(RTXI_LOG_PATH, "w")
+        proc = subprocess.Popen(rtxi_cmd, stdout=log_file, stderr=subprocess.STDOUT)
+        print(f"RTXI launched with PID {proc.pid}")
+        print(f"RTXI log: {RTXI_LOG_PATH}")
+    except FileNotFoundError:
+        print("Error: RTXI not found")
+        sys.exit(1)
+
+    win_id_out = [None]
+    t = threading.Thread(target=automate_rtxi, args=(proc, win_id_out, CONFIG_PATH), daemon=True)
+    t.start()
+
+    sockets = ["/tmp/rtxi-task-gen", "/tmp/rtxi-force-sensor-fz", "/tmp/rtxi-visualizer", "/tmp/rtxi-eeg-collector", "/tmp/rtxi-eeg-processor"]
+    print("Waiting for RTXI plugins to initialize...")
+    deadline = time.time() + 90
+    while time.time() < deadline:
+        if all(socket_live(s) for s in sockets):
+            print("RTXI plugins ready.")
+            time.sleep(2)
+            break
+        if proc.poll() is not None:
+            print(f"Error: RTXI exited before plugins were ready (code {proc.returncode})")
+            try:
+                with open(RTXI_LOG_PATH) as f:
+                    lines = f.readlines()
+                tail = "".join(lines[-25:]).strip()
+                if tail:
+                    print("--- RTXI log tail ---")
+                    print(tail)
+                    print("---------------------")
+            except Exception:
+                pass
+            sys.exit(1)
+        time.sleep(0.5)
+    else:
+        print("Warning: timed out waiting for RTXI sockets — launching GUI anyway")
+
+    # Hide RTXI window now that plugins are running
+    if win_id_out[0]:
+        subprocess.run(["xdotool", "windowminimize", win_id_out[0]], capture_output=True)
+
+    gui_path = os.path.join(SCRIPT_DIR, "gui.py")
+    gui_env = {}
+    for key in ["HOME", "USER", "LOGNAME", "DISPLAY", "XAUTHORITY", "XDG_RUNTIME_DIR", "LANG", "LC_ALL", "SHELL"]:
+        if key in os.environ:
+            gui_env[key] = os.environ[key]
+    gui_env["PATH"] = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+    gui_proc = subprocess.Popen(["/usr/bin/python3", gui_path], env=gui_env)
+
+    try:
+        gui_proc.wait()
+    finally:
+        print("GUI closed — shutting down RTXI...")
+        proc.terminate()
+        try:
+            proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            subprocess.run(["sudo", "pkill", "-x", "rtxi"], capture_output=True)
+
+if __name__ == "__main__":
+    main()

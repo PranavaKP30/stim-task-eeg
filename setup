@@ -1,0 +1,83 @@
+#!/usr/bin/env python3
+
+import json
+import os
+import shutil
+import subprocess
+import sys
+
+SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
+LIBS_DIR = os.path.join(SCRIPT_DIR, "libs")
+PLUGINS_DIR = os.path.join(SCRIPT_DIR, "plugins")
+PLUGINS_JSON = os.path.join(SCRIPT_DIR, "plugins.json")
+
+def clone_or_update(repo, branch, dest):
+    if os.path.isdir(os.path.join(dest, ".git")):
+        print(f"  Updating {dest}...")
+        r = subprocess.run(["git", "-C", dest, "pull"], capture_output=True, text=True)
+        if r.returncode != 0:
+            print(f"  Warning: git pull failed: {r.stderr.strip()}")
+    else:
+        if os.path.exists(dest):
+            shutil.rmtree(dest)
+        print(f"  Cloning {repo} (branch: {branch})...")
+        repo_url = f"https://github.com/{repo}.git"
+        r = subprocess.run(
+            ["git", "clone", "-b", branch, repo_url, dest],
+            capture_output=True, text=True
+        )
+        if r.returncode != 0:
+            print(f"  Error cloning {repo}: {r.stderr.strip()}")
+            sys.exit(1)
+
+def build_plugin(plugin_dir, name):
+    build_script = os.path.join(plugin_dir, "build")
+    if not os.path.isfile(build_script):
+        print(f"  Error: no build script found in {plugin_dir}")
+        sys.exit(1)
+
+    os.chmod(build_script, 0o755)
+    print(f"  Building {name}...")
+    r = subprocess.run(["./build"], cwd=plugin_dir, capture_output=True, text=True)
+    if r.returncode != 0:
+        print(f"  Build failed for {name}:")
+        print(r.stdout[-2000:] if r.stdout else "")
+        print(r.stderr[-2000:] if r.stderr else "")
+        sys.exit(1)
+
+def collect_so(plugin_dir, so_name, dest_path):
+    # Search the plugin dir for the built .so
+    for root, _, files in os.walk(plugin_dir):
+        if so_name in files:
+            src = os.path.join(root, so_name)
+            shutil.copy2(src, dest_path)
+            print(f"  Copied {so_name} -> libs/")
+            return
+    print(f"  Error: {so_name} not found after build in {plugin_dir}")
+    sys.exit(1)
+
+def main():
+    os.makedirs(LIBS_DIR, exist_ok=True)
+    os.makedirs(PLUGINS_DIR, exist_ok=True)
+
+    with open(PLUGINS_JSON) as f:
+        plugins = json.load(f)
+
+    for plugin in plugins:
+        name = plugin["name"]
+        repo = plugin["repo"]
+        branch = plugin.get("branch", "main")
+        so_name = f"lib{name}.so"
+        so_dest = os.path.join(LIBS_DIR, so_name)
+        plugin_dir = os.path.join(PLUGINS_DIR, name)
+
+        print(f"\n[{name}]")
+
+        clone_or_update(repo, branch, plugin_dir)
+        build_plugin(plugin_dir, name)
+        collect_so(plugin_dir, so_name, so_dest)
+
+    print("\nAll plugins ready.")
+
+if __name__ == "__main__":
+    main()
